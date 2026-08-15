@@ -548,6 +548,16 @@ struct SwapChain {
     present_mode: wgt::PresentMode,
     format: wgt::TextureFormat,
     size: wgt::Extent3d,
+    /// Bound the next latency-waitable wait in `acquire_texture` at one frame and
+    /// tolerate its timeout (one-shot). Set when `configure` resized this swapchain in
+    /// place with `ResizeBuffers`: that can leave the waitable unsignaled until a later
+    /// `Present`, so an unbounded first wait blocks for the caller's whole timeout with
+    /// nothing to wake it. The wait is BOUNDED rather than SKIPPED because the resize
+    /// does not always drain the latency semaphore: skipping while a credit was still
+    /// available leaks that credit permanently, and an interactive resize (one
+    /// `ResizeBuffers` per drag tick) leaks one per tick until presentation runs
+    /// entirely unpaced.
+    bounded_latency_wait: bool,
 }
 
 enum SurfaceTarget {
@@ -1287,6 +1297,13 @@ impl crate::Surface for Surface {
         // For high latency extra buffers seems excessive, so go with a minimum of 3 and beyond that add 1.
         let swap_chain_buffer = (config.maximum_frame_latency + 1).min(16);
 
+        // After `ResizeBuffers` the frame-latency waitable is not signaled again until a
+        // later `Present`, so the first `acquire_texture` after an in-place resize would
+        // block on it for the caller's whole timeout (wgpu-core passes 1s) with nothing to
+        // wake it. Remember that this configure resized in place, and skip exactly one
+        // wait. A freshly created swapchain does not need this: its latency semaphore
+        // starts out signaled with `maximum_frame_latency` credits.
+        let mut resized_in_place = false;
         let swap_chain = match self.swap_chain.write().take() {
             //Note: this path doesn't properly re-initialize all of the things
             Some(sc) => {
@@ -1304,6 +1321,7 @@ impl crate::Surface for Surface {
                     log::error!("ResizeBuffers failed: {err}");
                     return Err(crate::SurfaceError::Other("window is in use"));
                 }
+                resized_in_place = true;
                 raw
             }
             None => {
@@ -1472,6 +1490,7 @@ impl crate::Surface for Surface {
             present_mode: config.present_mode,
             format: config.format,
             size: config.extent,
+            bounded_latency_wait: resized_in_place,
         });
 
         Ok(())
@@ -1505,7 +1524,18 @@ impl crate::Surface for Surface {
             wgt::Dx12UseFrameLatencyWaitableObject::None
             | wgt::Dx12UseFrameLatencyWaitableObject::DontWait => {}
             wgt::Dx12UseFrameLatencyWaitableObject::Wait => {
-                unsafe { sc.wait(timeout) }?;
+                // One-shot: a `configure` that went through `ResizeBuffers` may have left
+                // the waitable unsignaled until a later `Present`, so the first wait after
+                // it is bounded at roughly one frame and a timeout is tolerated instead of
+                // stalling for the caller's whole timeout. When the semaphore does still
+                // hold a credit, this consumes it exactly like the normal arm, which is
+                // what keeps presentation paced across resize storms. See the field's doc.
+                if sc.bounded_latency_wait {
+                    sc.bounded_latency_wait = false;
+                    let _ = unsafe { sc.wait(Some(core::time::Duration::from_millis(16))) };
+                } else {
+                    unsafe { sc.wait(timeout) }?;
+                }
             }
         }
 
